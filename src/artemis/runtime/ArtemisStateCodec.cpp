@@ -2412,15 +2412,22 @@ bool DecodeNativeCaret(const NativeSerializerView& view, size_t scope_index,
 
   if (const auto local_field = view.Field(scope_index, 8)) {
     const auto local_scope = view.ScopeAt(*local_field);
-    size_t ignored_scope = 0;
-    uint32_t local_cursor = *local_field;
-    if (!local_scope.has_value() ||
-        !DecodeNativeVariables(view, *local_scope, locals, &ignored_scope,
-                               &local_cursor)) {
-      SetError(error, "native Artemis caret variables are malformed");
-      return false;
+    // saku-port: the retail Windows Rev.3307 build writes a non-variable
+    // object in field 8 of parent carets (for system/script.asb it is a small
+    // record holding the suspended tag name such as "calllua" and its
+    // arguments). Android builds put the caret's variable frame there. Only
+    // consume field 8 as locals when it decodes as a variable frame; otherwise
+    // keep empty locals instead of rejecting the whole save.
+    if (local_scope.has_value()) {
+      script::VariableStore::Frame decoded_locals;
+      size_t ignored_scope = 0;
+      uint32_t local_cursor = *local_field;
+      if (DecodeNativeVariables(view, *local_scope, &decoded_locals,
+                                &ignored_scope, &local_cursor)) {
+        *locals = std::move(decoded_locals);
+        cursor = std::max(cursor, local_cursor);
+      }
     }
-    cursor = std::max(cursor, local_cursor);
   }
   if (data_cursor != nullptr) *data_cursor = cursor;
   return true;

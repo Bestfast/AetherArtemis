@@ -2712,7 +2712,39 @@ bool ArtemisRuntime::ExecuteFileCommand(const RuntimeTag& tag,
     std::string target = AttributeString(tag, "target");
     if (save) target = script_.SaveLogicalPath(target);
     // CFile::Delete's return value is ignored by all three native variants.
-    if (!target.empty()) vfs_.Delete(target, &storage_error);
+    if (!target.empty()) {
+      vfs_.Delete(target, &storage_error);
+      if (storage_error) {
+        // saku-port: system/adv/fsave.lua deleteFile() passes
+        // s.savepath-prefixed paths (absolute on hosts with a writable root)
+        // without the save="1" flag. ArtemisVfs::Delete only accepts
+        // writable-root-relative paths, so map an absolute target that lies
+        // inside the writable root back to its relative form.
+        std::string normalized = target;
+        for (char& c : normalized) {
+          if (c == '\\') c = '/';
+        }
+        std::string root = vfs_.writable_root().lexically_normal().generic_u8string();
+        while (root.size() > 1 && root.back() == '/') root.pop_back();
+        std::string candidate;
+        if (!root.empty() && normalized.size() > root.size() + 1 &&
+            normalized.compare(0, root.size(), root) == 0 &&
+            normalized[root.size()] == '/') {
+          candidate = normalized.substr(root.size() + 1);
+        } else if (!normalized.empty() && normalized.front() == '/') {
+          // Fall back to stripping any leading slash; Delete still confines
+          // the final path to the writable root.
+          candidate = normalized.substr(1);
+        }
+        if (!candidate.empty()) {
+          storage::PfError second_error;
+          vfs_.Delete(candidate, &second_error);
+          if (second_error) {
+            Log(1, "file", "Artemis file delete failed: " + second_error.message);
+          }
+        }
+      }
+    }
     return true;
   }
   if (operation == "clear_cache") {
