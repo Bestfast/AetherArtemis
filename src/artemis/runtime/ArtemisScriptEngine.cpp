@@ -993,10 +993,18 @@ void ArtemisScriptEngine::RestoreSystemVariables() {
   variables_.Set("s.minimumsupportversion", Value(int64_t{1103}));
   variables_.Set("s.savedataversion", Value(save_data_version));
   variables_.Set("s.lp64", Value(int64_t{sizeof(void*) == 8 ? 1 : 0}));
-  if (NormalizeCommand(platform_) == "windows") {
+  // saku-port: the shipped Lua reads s.llp64 (LLP64 data model, double l) for
+  // its save-data architecture marker g.win32x64 = "win64_"..s.llp64. Upstream only
+  // defined s.lp64, so retail 64-bit saves were rejected as "Incompatible save
+  // data." on boot. Provide both spellings.
+  variables_.Set("s.llp64", Value(int64_t{sizeof(void*) == 8 ? 1 : 0}));
+  if (NormalizeCommand(platform_) == "windows" ||
+      NormalizeCommand(platform_) == "switch") {
     // Native Windows builds expose the host OS version as a fixed numeric
     // variable. AetherKiri's desktop Artemis provider emulates the modern
     // Windows target expected by current packages.
+    // saku-port: SWITCH is reported to the scripts as "windows" (Steam data set
+    // has no psw/ assets), so expose the same fixed variables.
     variables_.Set("s.windowsversion", Value(10.0));
     variables_.Set("s.windowstouch", Value(int64_t{0}));
   }
@@ -2111,6 +2119,14 @@ bool ArtemisScriptEngine::ExecuteVariable(const RuntimeTag& tag,
     else if (os == "ios") os = "iphone";
     else if (os == "android") os = "android";
     else if (os == "wasm") os = "webassembly";
+    // saku-port: the retail Steam data set has no Switch-only assets (no
+    // psw/ UI, no movie/sw/*.mp4); its [SWITCH]/list_switch.tbl profile expects
+    // them, and upstream mapped "switch" to "mac" (no table at all, aborting
+    // gameinit() with a nil 'conf'). Report "windows" for SWITCH so the shipped
+    // list_windows.tbl + pc/ UI + WMV movie profile is used; [SWITCH] keeps the
+    // 1920x1080 stage size. A native Switch package with real psw/ assets would
+    // instead want "switch" here.
+    else if (os == "switch") os = "windows";
     else os = "mac";
     variables_.Set(name, Value(os), local);
     return true;
@@ -2501,7 +2517,14 @@ bool ArtemisScriptEngine::ExecuteTag(RuntimeTag tag, bool apply_filter,
   }
   if (command == "return") return ReturnFrame(error);
   if (command == "exit") {
+    // [exit] / e:tag{"exit"} must terminate even when issued from a direct Lua
+    // tag dispatch (steam_init, error handlers, ...): ReturnFrame() keeps the
+    // root frame while direct_tag_dispatch_depth_ != 0, which made this loop
+    // spin forever. Force-unwind every frame regardless of that guard.
+    const size_t saved_dispatch_depth = direct_tag_dispatch_depth_;
+    direct_tag_dispatch_depth_ = 0;
     while (!stack_.empty()) ReturnFrame(nullptr);
+    direct_tag_dispatch_depth_ = saved_dispatch_depth;
     SetRunState(ScriptRunState::kExited);
     return true;
   }
@@ -2785,6 +2808,16 @@ ScriptRunState ArtemisScriptEngine::Step(size_t command_budget,
     const size_t node_depth = stack_.size();
     const auto node_document = frame.document;
     const script::IetNode node = frame.document->document.nodes()[node_index];
+    // SAKU_TRACE: temporary saku-port diagnostic (env-gated, silent by default).
+    static const bool saku_trace = std::getenv("SAKU_TRACE") != nullptr;
+    static size_t saku_trace_count = 0;
+    if (saku_trace && saku_trace_count < 3000) {
+      ++saku_trace_count;
+      std::fprintf(stderr, "[TRACE] %s:%zu depth=%zu state=%d type=%d name=%s text=%.40s\n",
+                   CurrentFile().c_str(), node_index, stack_.size(),
+                   static_cast<int>(state_), static_cast<int>(node.type),
+                   node.name.c_str(), node.text.c_str());
+    }
     if (sink_ != nullptr &&
         !sink_->BeforeScriptNode(CurrentFile(), node_index,
                                 node, &variables_,
