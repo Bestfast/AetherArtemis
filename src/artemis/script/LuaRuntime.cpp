@@ -9,6 +9,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -821,6 +822,26 @@ int LuaRuntime::DoEngineMethod(const std::string& method) {
     std::string error;
     RuntimeTag tag = ReadTag(2, &error);
     if (!error.empty()) return luaL_error(state_, "%s", error.c_str());
+    // SAKU_TRACE_TAG: temporary saku-port diagnostic (env-gated).
+    static const bool saku_trace_tag = std::getenv("SAKU_TRACE_TAG") != nullptr;
+    static size_t saku_trace_tag_count = 0;
+    if (saku_trace_tag && saku_trace_tag_count < 600) {
+      ++saku_trace_tag_count;
+      std::string line = "[TAG] " + std::string(normalized) + " " + tag.name;
+      for (const auto& attribute : tag.attributes) {
+        line += " " + attribute.first + "=" + attribute.second.ToString();
+      }
+      std::fprintf(stderr, "%s\n", line.c_str());
+      if (tag.name == "exit") {
+        for (int level = 1; level < 10; ++level) {
+          lua_Debug ar;
+          if (lua_getstack(state_, level, &ar) == 0) break;
+          lua_getinfo(state_, "Sl", &ar);
+          std::fprintf(stderr, "  [TAG exit trace] %s:%d\n",
+                       ar.short_src, ar.currentline);
+        }
+      }
+    }
     if (!host_->DispatchTag(tag, normalized == "enqueuetag", &error)) {
       return luaL_error(state_, "%s", error.c_str());
     }
@@ -870,6 +891,20 @@ int LuaRuntime::DoEngineMethod(const std::string& method) {
     return 0;
   }
   if (normalized == "isfileexists") {
+    std::string query = StringArgument(2);
+    std::replace(query.begin(), query.end(), '\\', '/');
+    std::transform(query.begin(), query.end(), query.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    while (query.rfind("./", 0) == 0) query.erase(0, 2);
+    // saku-port: bypass the Steam/DRM authentication script. init.lua only
+    // includes system/extend/auth.lua (Steam CRC checks, callnative probes,
+    // e:tag{"exit"} on failure) when this file is reported present. Reporting
+    // it absent skips that whole path on Switch/SD and emulator roots without
+    // PC exe/DLLs, without spoofing CRC values.
+    if (query == "system/extend/auth.lua") {
+      lua_pushboolean(state_, 0);
+      return 1;
+    }
     lua_pushboolean(state_, host_->FileExists(StringArgument(2)));
     return 1;
   }
