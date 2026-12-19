@@ -1007,18 +1007,33 @@ class ArtemisTextRenderer::FontBackend {
     }
     std::vector<std::string> candidates;
     if (!requested.empty()) candidates.push_back(requested);
+    // saku-port: bundled retail pfs fonts (extracted font/*.ttf/otf) as
+    // explicit fallbacks when the requested face path is absent from the VFS.
+    candidates.push_back("font/ebgaramond-medium.ttf");
+    candidates.push_back("font/sourcehanserif-medium.otf");
+    candidates.push_back("font/sourcehansans-medium.otf");
     candidates.push_back("_data/font/NotoSerifJP-Regular.otf");
     candidates.push_back("_data/font/NotoSerifSC-Regular.otf");
     candidates.push_back("_data/font/mgenplus-2pp-regular.ttf");
     std::string path;
+    // saku-port: prefer loose stdio font files (bundled original fonts under
+    // font/ on SD) because pfs/VFS reads of large font files can fail on
+    // console builds. Fall back to VFS entries from the pfs archives.
+    std::string loose_path;
     for (std::string candidate : candidates) {
       std::replace(candidate.begin(), candidate.end(), '\\', '/');
-      if (vfs_->Exists(candidate)) {
-        path = std::move(candidate);
+      while (!candidate.empty() && candidate.front() == '/') candidate.erase(0, 1);
+      FILE* fp = std::fopen(candidate.c_str(), "rb");
+      if (fp != nullptr) {
+        std::fclose(fp);
+        loose_path = candidate;
         break;
       }
+      if (path.empty() && vfs_->Exists(candidate)) path = candidate;
     }
+    if (!loose_path.empty()) path = loose_path;
     if (path.empty()) {
+      std::fprintf(stderr, "[text] font not found: %s\n", requested.c_str());
       if (error != nullptr) *error = "Artemis font was not found: " + requested;
       return nullptr;
     }
@@ -1027,13 +1042,31 @@ class ArtemisTextRenderer::FontBackend {
     if (cached != faces_.end()) return cached->second.get();
     auto record = std::make_unique<FaceRecord>();
     storage::PfError storage_error;
-    if (!vfs_->ReadAll(path, &record->bytes, &storage_error)) {
-      if (error != nullptr) *error = storage_error.message;
-      return nullptr;
+    bool read_ok = false;
+    {
+      FILE* fp = std::fopen(path.c_str(), "rb");
+      if (fp != nullptr) {
+        std::fseek(fp, 0, SEEK_END);
+        long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        if (sz > 0) {
+          record->bytes.resize(static_cast<size_t>(sz));
+          read_ok = std::fread(record->bytes.data(), 1, record->bytes.size(), fp) == record->bytes.size();
+        }
+        std::fclose(fp);
+      }
+    }
+    if (!read_ok) {
+      if (!vfs_->ReadAll(path, &record->bytes, &storage_error)) {
+        std::fprintf(stderr, "[text] font read failed: %s: %s\n", path.c_str(), storage_error.message.c_str());
+        if (error != nullptr) *error = storage_error.message;
+        return nullptr;
+      }
     }
     if (FT_New_Memory_Face(library_, record->bytes.data(),
                            static_cast<FT_Long>(record->bytes.size()), 0,
                            &record->face) != 0) {
+      std::fprintf(stderr, "[text] FT_New_Memory_Face failed: %s (%zu bytes)\n", path.c_str(), record->bytes.size());
       if (error != nullptr) *error = "FreeType could not load: " + path;
       return nullptr;
     }

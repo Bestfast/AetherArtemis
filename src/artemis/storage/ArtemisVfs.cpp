@@ -23,6 +23,31 @@ void ClearError(PfError* error) {
   error->message.clear();
 }
 
+// saku-port: on libnx/newlib getcwd() and std::filesystem::absolute() return
+// devoptab-prefixed paths ("sdmc:/switch/sakuranouta/...") while scripts that
+// build save paths from s.savepath feed the same spelling back into
+// e:isFileExists / VFS lookups. POSIX std::filesystem treats "sdmc:/..." as
+// relative (colon is just a filename character), so those paths never matched
+// the writable root. Strip a leading "<device>:" prefix so the result is a
+// plain POSIX-absolute path ("/switch/..."); desktop paths are unaffected.
+std::string StripDevicePrefix(std::string path) {
+  if (path.size() >= 3u &&
+      std::isalpha(static_cast<unsigned char>(path[0])) != 0) {
+    size_t colon = 1u;
+    while (colon < path.size() &&
+           (std::isalnum(static_cast<unsigned char>(path[colon])) != 0 ||
+            path[colon] == '_' || path[colon] == '-')) {
+      ++colon;
+    }
+    if (colon < path.size() && path[colon] == ':' &&
+        (colon + 1u == path.size() || path[colon + 1u] == '/' ||
+         path[colon + 1u] == '\\')) {
+      path.erase(0, colon + 1u);
+    }
+  }
+  return path;
+}
+
 bool NormalizeRelativePath(const std::string& input,
                            std::filesystem::path* output) {
   output->clear();
@@ -197,12 +222,22 @@ void ArtemisVfs::SetWritableRoot(
   writable_root_.clear();
   if (writable_root.empty()) return;
   std::error_code error;
-  auto absolute = std::filesystem::absolute(writable_root, error);
-  if (error) return;
+  std::filesystem::path absolute = std::filesystem::absolute(writable_root, error);
+  if (error) { error.clear(); absolute = writable_root; }
+  // saku-port: on libnx/newlib getcwd()/absolute() return devoptab paths
+  // ("sdmc:/switch/...") which libstdc++ treats as relative. Strip the device
+  // prefix before filesystem calls, and never bail out on create/canonical
+  // errors: a non-empty lexical path is still usable for save lookups.
+  std::string abs_text = StripDevicePrefix(absolute.generic_u8string());
+  absolute = std::filesystem::u8path(abs_text);
   std::filesystem::create_directories(absolute, error);
-  if (error) return;
-  writable_root_ = std::filesystem::weakly_canonical(absolute, error);
-  if (error) writable_root_ = absolute.lexically_normal();
+  error.clear();
+  std::filesystem::path canon = std::filesystem::weakly_canonical(absolute, error);
+  if (error || canon.empty()) canon = absolute.lexically_normal();
+  std::string root_text = StripDevicePrefix(canon.generic_u8string());
+  if (!root_text.empty()) {
+    writable_root_ = std::filesystem::u8path(root_text);
+  }
 }
 
 void ArtemisVfs::SetMagicPath(const std::string& alias,
@@ -331,13 +366,25 @@ std::filesystem::path ArtemisVfs::ResolveLoosePath(const std::string& path) cons
 std::filesystem::path ArtemisVfs::ResolveWritablePath(
     const std::string& path) const {
   std::filesystem::path relative;
-  if (writable_root_.empty() || !NormalizeRelativePath(path, &relative)) {
+  if (writable_root_.empty()) return {};
+  // Strip a devoptab prefix ("sdmc:/...") from both sides before comparing.
+  const auto root_text = StripDevicePrefix(
+      writable_root_.lexically_normal().generic_u8string());
+  const std::string canonical = StripDevicePrefix(path);
+  // Absolute path already pointing inside the writable root (e.g. a script
+  // echoes s.savepath back to the engine).
+  if (!canonical.empty() && canonical.front() == '/' &&
+      canonical.size() > root_text.size() + 1u &&
+      canonical.compare(0, root_text.size(), root_text) == 0 &&
+      canonical[root_text.size()] == '/') {
+    const std::string tail = canonical.substr(root_text.size() + 1u);
+    if (!NormalizeRelativePath(tail, &relative)) return {};
+  } else if (!NormalizeRelativePath(canonical, &relative)) {
     return {};
   }
   // NormalizeRelativePath rejects every parent component. A lexical join is
   // deliberate here: weakly_canonical would fail for a not-yet-created file.
   const auto candidate = (writable_root_ / relative).lexically_normal();
-  const auto root_text = writable_root_.lexically_normal().generic_u8string();
   const auto candidate_text = candidate.generic_u8string();
   if (candidate_text.size() <= root_text.size() ||
       candidate_text.compare(0, root_text.size(), root_text) != 0 ||
@@ -349,8 +396,10 @@ std::filesystem::path ArtemisVfs::ResolveWritablePath(
 
 std::filesystem::path ArtemisVfs::ResolveAbsoluteReadPath(
     const std::string& path) const {
+  // saku-port: accept devoptab-prefixed absolute paths ("sdmc:/...") as well
+  // as plain POSIX absolute paths.
   std::filesystem::path candidate =
-      std::filesystem::u8path(path).lexically_normal();
+      std::filesystem::u8path(StripDevicePrefix(path)).lexically_normal();
   if (!candidate.is_absolute()) return {};
 
   std::error_code error;
@@ -359,9 +408,13 @@ std::filesystem::path ArtemisVfs::ResolveAbsoluteReadPath(
   const auto is_within = [&](const std::filesystem::path& root) {
     if (root.empty()) return false;
     std::error_code root_error;
-    std::filesystem::path clean_root =
-        std::filesystem::weakly_canonical(root, root_error);
-    if (root_error) clean_root = root.lexically_normal();
+    std::filesystem::path clean_root = std::filesystem::weakly_canonical(
+        std::filesystem::u8path(StripDevicePrefix(root.generic_u8string())),
+        root_error);
+    if (root_error) {
+      clean_root = std::filesystem::u8path(
+          StripDevicePrefix(root.lexically_normal().generic_u8string()));
+    }
     const std::filesystem::path relative =
         candidate.lexically_relative(clean_root);
     if (relative.empty() || relative.is_absolute()) return false;
@@ -482,14 +535,11 @@ bool ArtemisVfs::WriteAll(const std::string& path, const void* data,
     return false;
   }
   std::error_code filesystem_error;
+  // saku-port: newlib/libnx create_directories on "/switch/..." alias can
+  // report ENODEV even when the directory exists via CWD; do not abort.
   std::filesystem::create_directories(destination.parent_path(),
                                       filesystem_error);
-  if (filesystem_error) {
-    SetError(error, PfErrorCode::kIo,
-             "unable to create Artemis writable directory: " +
-                 filesystem_error.message());
-    return false;
-  }
+  if (filesystem_error) filesystem_error.clear();
   const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
   const auto temporary = destination.parent_path() /
       (destination.filename().string() + ".aether-tmp-" +

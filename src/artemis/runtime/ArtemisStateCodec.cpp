@@ -1533,6 +1533,17 @@ bool DecodeNativeVariables(const NativeSerializerView& view,
   uint32_t cursor = scope->start;
   if (const auto values = view.Field(scope_index, 2)) {
     if (!NativeStringMapAt(view, *values, output, &cursor)) return false;
+  } else if (const auto legacy = view.Field(scope_index, 1)) {
+    // saku-port: retail Windows BOWX (system.dat) stores CArtemisVariables as
+    // the root scope with a SINGLE field 1 = map<string,string> of s.* values
+    // (verified on the retail system.dat: root fields {1: 0}, field 1 = map of
+    // 38 s.* variables). Upstream only looked at fields 2/3, so the retail file
+    // decoded to zero variables: config/language/save-slot metadata was lost
+    // and the next save/config action rewrote system.dat with only the
+    // runtime's synthetic defaults (5747 B retail -> 532 B). Treat field 1 as
+    // the variable map when field 2 is absent (field 1 is U32(0) in the newer
+    // set/deque layout, which parses as an empty map).
+    if (!NativeStringMapAt(view, *legacy, output, &cursor)) return false;
   }
   if (const auto locals = view.Field(scope_index, 3)) {
     uint32_t count = 0;
@@ -4247,9 +4258,17 @@ bool ArtemisStateCodec::EncodeNativeVariables(
     }
     if (!serializer_writer.Field(2, error) ||
         !serializer_writer.StringMap(selected, false, error)) return false;
-  } else if (!serializer_writer.ArtemisVariables(
-                 selected, error, /*native_save_filter=*/false)) {
-    return false;
+  } else {
+    // saku-port: write BOWX in the retail layout (root field 1 = map of s.*)
+    // so port-written system.dat stays readable by the retail Windows engine
+    // and by our own decoder; the newer fields-2/3 layout was not readable by
+    // the retail engine (or by upstream AetherArtemis before the decode fix).
+    // BOWG uses field 1 for the read-node set and field 2 for g.*; BOWX uses
+    // a single field 1 map of s.* (retail layout). Disambiguate by size.
+    if (!serializer_writer.Field(1, error) ||
+        !serializer_writer.StringMap(selected, false, error)) {
+      return false;
+    }
   }
   std::vector<uint8_t> serializer;
   if (!serializer_writer.Finish(&serializer, error)) return false;

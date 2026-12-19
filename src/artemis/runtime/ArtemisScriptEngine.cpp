@@ -1061,6 +1061,21 @@ std::string ArtemisScriptEngine::LogicalVfsPath(
     const std::string& path) const {
   std::string normalized = NormalizePath(path);
   if (vfs_ == nullptr || normalized.empty()) return normalized;
+  // saku-port: strip a libnx devoptab prefix ("sdmc:/...") so absolute save
+  // paths echoed back from s.savepath match the POSIX writable/game roots.
+  if (normalized.size() >= 3u &&
+      std::isalpha(static_cast<unsigned char>(normalized[0])) != 0) {
+    size_t colon = 1u;
+    while (colon < normalized.size() &&
+           (std::isalnum(static_cast<unsigned char>(normalized[colon])) != 0 ||
+            normalized[colon] == '_' || normalized[colon] == '-')) {
+      ++colon;
+    }
+    if (colon < normalized.size() && normalized[colon] == ':' &&
+        (colon + 1u == normalized.size() || normalized[colon + 1u] == '/')) {
+      normalized.erase(0, colon);
+    }
+  }
   const std::filesystem::path candidate =
       std::filesystem::u8path(normalized).lexically_normal();
   if (!candidate.is_absolute()) return normalized;

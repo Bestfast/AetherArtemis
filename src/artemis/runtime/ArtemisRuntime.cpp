@@ -1878,13 +1878,15 @@ bool ArtemisRuntime::Open(const std::filesystem::path& game_root,
       return false;
     }
     std::error_code directory_error;
-    std::filesystem::create_directories(
-        vfs_.writable_root() / relative_save_path, directory_error);
+    std::filesystem::path save_dir_path = vfs_.writable_root() / relative_save_path;
+    // saku-port: newlib/libnx create_directories on stripped "/switch/..."
+    // alias can fail with ENODEV even though savedata exists via CWD. The host
+    // already pre-creates it (and host import does), so treat create failure as
+    // non-fatal and continue; later writes surface real errors.
+    std::filesystem::create_directories(save_dir_path, directory_error);
     if (directory_error) {
-      last_error_ = "unable to create Artemis save directory: " +
-                    directory_error.message();
-      Log(4, "storage", last_error_);
-      return false;
+      Log(1, "storage", "saku-port: create_directories(" + save_dir_path.generic_u8string() +
+                            ") failed (" + directory_error.message() + "); continuing");
     }
   }
   ScriptEngineError script_error;
@@ -2735,6 +2737,37 @@ bool ArtemisRuntime::ExecuteFileCommand(const RuntimeTag& tag,
           // Fall back to stripping any leading slash; Delete still confines
           // the final path to the writable root.
           candidate = normalized.substr(1);
+        }
+        if (candidate.empty() && normalized.find('/') != std::string::npos) {
+          // saku-port: retail save media (and port UI layers) may delete a
+          // thumbnail/save referenced by an old absolute path that is not
+          // under this device's writable root (e.g. a PC path like "<drive>:\\Games\\...\\savedata/save0161.png"
+          // or another root's ".artemis-games/<hash>").
+          // Map it to its basename inside the current writable save dir so
+          // ERASE DATA / overwrite still removes the local file.
+          const size_t slash = normalized.find_last_of('/');
+          std::string basename = normalized.substr(slash + 1u);
+          std::string lower = basename;
+          std::transform(lower.begin(), lower.end(), lower.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          // Only promote host-path style targets (".../savedata/x" or
+          // absolute paths); never strip a relative logical path.
+          const bool host_style =
+              normalized.front() == '/' ||
+              (normalized.size() >= 2u &&
+               std::isalpha(static_cast<unsigned char>(normalized[0])) != 0 &&
+               normalized[1] == ':') ||
+              normalized.find("savedata/") != std::string::npos;
+          if (host_style && !basename.empty()) {
+            for (const std::string& name : {basename, lower}) {
+              const std::string save_rel = "savedata/" + name;
+              if (vfs_.Exists(save_rel) ||
+                  vfs_.Exists(std::string(".artemis-games/") + name)) {
+                candidate = save_rel;
+                break;
+              }
+            }
+          }
         }
         if (!candidate.empty()) {
           storage::PfError second_error;
