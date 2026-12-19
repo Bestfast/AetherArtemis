@@ -3307,6 +3307,9 @@ bool ArtemisRuntime::Tick(uint32_t delta_ms) {
   // barrier; preserve the displayed frame rather than that intermediate
   // black stage.
   renderer_.CaptureHostPresentedFrame();
+  // Accumulate the changed stage region for partial texture uploads for the
+  // frames composited during this tick (full frame if any composite is full).
+  renderer_.BeginTickUpload();
   ResumeMissingOpeningWait();
   if (pending_runtime_commands_.empty() &&
       !surface_barrier_chain_active_) {

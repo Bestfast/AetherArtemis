@@ -250,6 +250,18 @@ class ArtemisRuntime final : public ArtemisCommandSink {
   uint32_t emote_render_width() const { return emote_render_width_; }
   uint32_t emote_render_height() const { return emote_render_height_; }
   double composite_cost_ms() const { return renderer_.composite_cost_ms(); }
+  double transition_cost_ms() const { return renderer_.transition_cost_ms(); }
+  uint64_t composite_calls() const { return renderer_.composite_calls(); }
+  uint64_t partial_candidates() const { return renderer_.partial_candidates(); }
+  uint64_t partial_promoted() const { return renderer_.partial_promoted(); }
+  std::string partial_reject_reason() const { return renderer_.partial_reject_reason(); }
+  uint64_t transition_renders() const { return renderer_.transition_renders(); }
+  double last_composite_sample_ms() const { return renderer_.last_composite_sample_ms(); }
+  double last_transition_sample_ms() const { return renderer_.last_transition_sample_ms(); }
+  uint32_t last_composite_pixels() const { return renderer_.last_composite_pixels(); }
+  void last_dirty_region(int* l, int* t, int* r, int* b, bool* partial) const {
+    renderer_.last_dirty_region(l, t, r, b, partial);
+  }
   double presentation_cost_ms() const { return presentation_cost_ms_; }
   size_t emote_active_player_count() const {
     return 0;

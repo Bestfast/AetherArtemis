@@ -23,7 +23,9 @@ struct RgbaAlphaBounds {
     };
     uint32_t first = 0;
     uint32_t end = width;
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__SWITCH__)
+    // saku-port: NEON scan disabled on Switch - scalar below is exact and
+    // avoids any codegen difference on libnx/libounce builds.
     while (end - first >= 16 && vmaxvq_u8(vld4q_u8(pixel(first)).val[3]) == 0)
       first += 16;
     while (end - first >= 16 && vmaxvq_u8(vld4q_u8(pixel(end - 16)).val[3]) == 0)
@@ -44,7 +46,7 @@ struct RgbaAlphaBounds {
     bottom = y + 1;
     if (!opaque) return;
     uint32_t x = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__SWITCH__)
     for (; width - x >= 16; x += 16) {
       if (vminvq_u8(vld4q_u8(pixel(x)).val[3]) != 255) {
         opaque = false;

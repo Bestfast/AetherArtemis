@@ -150,6 +150,42 @@ class ArtemisRenderer final : public ArtemisCommandSink {
                ? surface_barrier_visible_serial_
                : frame_serial_;
   }
+  // Region of the stage changed by all composites since BeginTickUpload(),
+  // or the whole stage when any composite was full-frame.
+  void BeginTickUpload() {
+    upload_partial_ = true;
+    upload_region_valid_ = false;
+  }
+  void InvalidateUploadRegion() {
+    upload_partial_ = false;
+    upload_region_valid_ = false;
+  }
+  void last_dirty_region(int* left, int* top, int* right, int* bottom,
+                         bool* partial) const {
+    if (upload_partial_ && upload_region_valid_ && upload_region_.valid()) {
+      *left = upload_region_.left;
+      *top = upload_region_.top;
+      *right = upload_region_.right;
+      *bottom = upload_region_.bottom;
+      *partial = true;
+      return;
+    }
+    *left = 0;
+    *top = 0;
+    *right = static_cast<int>(width_);
+    *bottom = static_cast<int>(height_);
+    *partial = false;
+  }
+  double transition_cost_ms() const { return transition_cost_ms_; }
+  uint64_t composite_calls() const { return composite_calls_; }
+  uint64_t partial_candidates() const { return partial_candidates_; }
+  uint64_t partial_promoted() const { return partial_promoted_; }
+  std::string partial_reject_reason() const { return partial_reject_reason_; }
+  uint64_t transition_renders() const { return transition_renders_; }
+  uint64_t transition_render_skips() const { return transition_render_skips_; }
+  double last_composite_sample_ms() const { return last_composite_sample_ms_; }
+  double last_transition_sample_ms() const { return last_transition_sample_ms_; }
+  uint32_t last_composite_pixels() const { return last_composite_pixels_; }
   const std::vector<uint8_t>& frame() const {
     return surface_barrier_stage_active_
                ? surface_barrier_visible_frame_
@@ -530,6 +566,7 @@ class ArtemisRenderer final : public ArtemisCommandSink {
   void CompleteTransition();
   std::shared_ptr<RgbaImage> TileToStage(const RgbaImage& image) const;
   void MarkFrameDirty(bool invalidate_gpu_plan = true);
+  void MarkLayerDirty(const Layer& layer, bool invalidate_gpu_plan = true);
   bool ImageContentBounds(const Layer& layer, const RgbaImage& image,
                           DirtyRegion* bounds) const;
   void MarkEmoteFrameDirty(const Layer& layer);
@@ -584,8 +621,35 @@ class ArtemisRenderer final : public ArtemisCommandSink {
   bool dirty_ = true;
   DirtyRegion dirty_region_;
   bool dirty_region_valid_ = false;
+  // Partial-repaint candidate: the only changed layer is a normal-blend text
+  // surface over an unchanged background (message surface updates).
+  bool partial_candidate_valid_ = false;
+  DirtyRegion partial_region_;
+  bool partial_region_valid_ = false;
+  bool upload_partial_ = false;
+  bool upload_region_valid_ = false;
+  DirtyRegion upload_region_;
   std::unordered_map<std::string, DirtyRegion> emote_bounds_;
   double composite_cost_ms_ = 0.0;
+  double transition_cost_ms_ = 0.0;
+  uint64_t composite_calls_ = 0;
+  uint64_t transition_renders_ = 0;
+  uint64_t transition_render_skips_ = 0;
+  uint64_t partial_candidates_ = 0;
+  uint64_t partial_promoted_ = 0;
+  std::string partial_reject_reason_;
+  std::string last_partial_layer_;
+
+  uint64_t transition_rendered_elapsed_ = 0;
+  bool transition_frame_valid_ = false;
+  double last_composite_sample_ms_ = 0.0;
+  double last_transition_sample_ms_ = 0.0;
+  uint32_t last_composite_pixels_ = 0;
+  int last_dirty_left_ = 0;
+  int last_dirty_top_ = 0;
+  int last_dirty_right_ = 0;
+  int last_dirty_bottom_ = 0;
+  bool last_dirty_partial_ = false;
   StageTransition transition_;
   bool transition_completion_pending_ = false;
   std::optional<std::string> text_tween_wait_id_;

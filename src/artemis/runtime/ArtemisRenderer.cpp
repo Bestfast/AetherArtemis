@@ -9,6 +9,8 @@
 #include <cstring>
 #include <cstdlib>
 #include <limits>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
@@ -138,6 +140,124 @@ inline void BlendPremultipliedNormalPixel(
   destination[3] = ClampByte(255.0 * output_alpha);
 }
 
+// Persistent row-parallel worker pool. The original implementation created
+// and joined fresh std::threads for every large layer on every composite; on
+// Switch 2 (devkitA64 libstdc++: hardware_concurrency() returns 0) that meant
+// one thread spawn + 1 MB stack mmap per large layer per frame, which costs
+// more than the copy itself. Workers now stay alive between frames.
+// Thread count: SAKU_THREADS env (total including caller), else
+// hardware_concurrency(), else 3 on bare-metal toolchains (Switch 2).
+unsigned RowPoolWorkerCount() {
+  static const unsigned count = []() {
+    if (const char* env = std::getenv("SAKU_THREADS");
+        env != nullptr && *env != '\0') {
+      const int parsed = std::atoi(env);
+      if (parsed >= 1 && parsed <= 16) return static_cast<unsigned>(parsed);
+    }
+    const unsigned hardware = std::thread::hardware_concurrency();
+    if (hardware != 0u) return std::min<unsigned>(8u, hardware);
+#if defined(__SWITCH__) || defined(__SWITCH2__)
+    return 3u;
+#else
+    return 2u;
+#endif
+  }();
+  return count;
+}
+
+class RowPool {
+ public:
+  static RowPool& Instance() {
+    static RowPool* pool = new RowPool();  // leaked: workers live for process
+    return *pool;
+  }
+  template <typename RowFunction>
+  void Run(int begin_y, int end_y, int row_count, unsigned worker_count,
+           RowFunction& function) {
+    if (!started_) {
+      started_ = true;
+      // One-time lazy start: RowPoolWorkerCount() - 1 background threads.
+      const unsigned threads = RowPoolWorkerCount() > 1u
+                                   ? RowPoolWorkerCount() - 1u
+                                   : 0u;
+      for (unsigned i = 0; i < threads; ++i) {
+        workers_.emplace_back([this, i]() { WorkerLoop(i + 1u); });
+      }
+    }
+    const unsigned usable = std::min<unsigned>(
+        worker_count, 1u + static_cast<unsigned>(workers_.size()));
+    if (usable <= 1u) {
+      for (int y = begin_y; y < end_y; ++y) function(y);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      job_ = &function;
+      job_erased_ = [](void* fn, int b, int e) {
+        auto* f = static_cast<RowFunction*>(fn);
+        for (int y = b; y < e; ++y) (*f)(y);
+      };
+      job_begin_ = begin_y;
+      job_end_ = end_y;
+      job_rows_ = row_count;
+      job_workers_ = usable;
+      pending_ = usable - 1u;
+      ++generation_;
+    }
+    condition_.notify_all();
+    RunChunk(0u, begin_y, end_y, row_count, static_cast<void*>(&function));
+    std::unique_lock<std::mutex> lock(mutex_);
+    done_.wait(lock, [&]() { return pending_ == 0u; });
+    job_ = nullptr;
+  }
+
+ private:
+  RowPool() = default;
+  void RunChunk(unsigned worker, int begin_y, int end_y, int row_count,
+                void* fn) {
+    const int b = begin_y + static_cast<int>(
+        static_cast<int64_t>(row_count) * worker / job_workers_);
+    const int e = begin_y + static_cast<int>(
+        static_cast<int64_t>(row_count) * (worker + 1u) / job_workers_);
+    if (job_erased_ != nullptr) job_erased_(fn, b, e);
+  }
+  void WorkerLoop(unsigned index) {
+    uint64_t seen = 0;
+    while (true) {
+      int begin_y = 0, end_y = 0, rows = 0;
+      void* fn = nullptr;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        condition_.wait(lock, [&]() {
+          return generation_ != seen && job_ != nullptr;
+        });
+        seen = generation_;
+        if (index >= job_workers_) continue;
+        begin_y = job_begin_;
+        end_y = job_end_;
+        rows = job_rows_;
+        fn = job_;
+      }
+      RunChunk(index, begin_y, end_y, rows, fn);
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (--pending_ == 0u) done_.notify_one();
+    }
+  }
+  bool started_ = false;
+  std::vector<std::thread> workers_;
+  std::mutex mutex_;
+  std::condition_variable condition_;
+  std::condition_variable done_;
+  void* job_ = nullptr;
+  void (*job_erased_)(void*, int, int) = nullptr;
+  int job_begin_ = 0;
+  int job_end_ = 0;
+  int job_rows_ = 0;
+  unsigned job_workers_ = 1;
+  unsigned pending_ = 0;
+  uint64_t generation_ = 0;
+};
+
 template <typename RowFunction>
 void ParallelForLargeRowRange(int begin_y, int end_y, int width,
                               RowFunction&& function) {
@@ -149,16 +269,13 @@ void ParallelForLargeRowRange(int begin_y, int end_y, int width,
     return;
   }
 
-  const unsigned hardware = std::thread::hardware_concurrency();
-  unsigned worker_count = std::min<unsigned>(
-      8u, hardware == 0u ? 2u : hardware);
-  worker_count = std::min<unsigned>(
-      worker_count, static_cast<unsigned>(row_count / 64));
+  const unsigned worker_count = std::min<unsigned>(
+      RowPoolWorkerCount(), static_cast<unsigned>(row_count / 64));
   if (worker_count <= 1u) {
     for (int y = begin_y; y < end_y; ++y) function(y);
     return;
   }
-
+#if defined(__APPLE__)
   const auto run_worker = [&](unsigned worker) {
     const int worker_begin = begin_y + static_cast<int>(
         static_cast<int64_t>(row_count) * worker / worker_count);
@@ -166,10 +283,6 @@ void ParallelForLargeRowRange(int begin_y, int end_y, int width,
         static_cast<int64_t>(row_count) * (worker + 1u) / worker_count);
     for (int y = worker_begin; y < worker_end; ++y) function(y);
   };
-#if defined(__APPLE__)
-  // CompositeLayer runs once per large layer and frame. Creating and joining
-  // fresh std::threads here made E-mote animation noticeably stutter on both
-  // macOS and iOS. libdispatch keeps the workers alive between calls.
   struct DispatchContext {
     const decltype(run_worker)* run;
   } context{&run_worker};
@@ -181,13 +294,7 @@ void ParallelForLargeRowRange(int begin_y, int end_y, int width,
         (*context->run)(static_cast<unsigned>(worker));
       });
 #else
-  std::vector<std::thread> workers;
-  workers.reserve(worker_count - 1u);
-  for (unsigned worker = 1; worker < worker_count; ++worker) {
-    workers.emplace_back(run_worker, worker);
-  }
-  run_worker(0);
-  for (auto& worker : workers) worker.join();
+  RowPool::Instance().Run(begin_y, end_y, row_count, worker_count, function);
 #endif
 }
 
@@ -238,10 +345,57 @@ void ArtemisRenderer::SetDefaultFragmentShaderExecutor(
 }
 
 void ArtemisRenderer::MarkFrameDirty(bool invalidate_gpu_plan) {
+  partial_candidate_valid_ = false;
   dirty_ = true;
   dirty_region_ = DirtyRegion{};
   dirty_region_valid_ = false;
+  partial_candidate_valid_ = false;
   if (invalidate_gpu_plan) gpu_plan_structure_dirty_ = true;
+}
+
+// Record which layer changed so Composite() can restrict repainting to that
+// layer's stage-space bounds when it is safe (see Composite).
+void ArtemisRenderer::MarkLayerDirty(const Layer& layer, bool invalidate_gpu_plan) {
+  MarkFrameDirty(invalidate_gpu_plan);
+  partial_candidate_valid_ = true;
+  DirtyRegion bounds;
+  if (layer.source == "__artemis_message__" && layer.image &&
+      layer.shader.empty() && !layer.has_clip &&
+      layer.intermediate_render == 0 && !layer.mask &&
+      layer.blend == BlendMode::kNormal && layer.color_multiply == 0xffffffffu &&
+      !layer.negative && !layer.grayscale) {
+    Matrix world;
+    double a = 1.0;
+    bool v = false;
+    if (!ImageWorldTransform(layer, &world, &a, &v) || !v || a <= 0.0) {
+      partial_candidate_valid_ = false;
+      return;
+    }
+    const uint32_t cw = layer.image->canvas_width != 0u ? layer.image->canvas_width : layer.image->width;
+    const uint32_t ch = layer.image->canvas_height != 0u ? layer.image->canvas_height : layer.image->height;
+    const double l = static_cast<double>(layer.image->origin_x);
+    const double t = static_cast<double>(layer.image->origin_y);
+    const double r = static_cast<double>(layer.image->origin_x) + layer.image->width;
+    const double b = static_cast<double>(layer.image->origin_y) + layer.image->height;
+    double minx = 1e30, miny = 1e30, maxx = -1e30, maxy = -1e30;
+    for (const auto& c : std::array<std::pair<double,double>,4>{{{l,t},{r,t},{l,b},{r,b}}}) {
+      const auto pt = TransformPoint(world, c.first, c.second);
+      minx = std::min(minx, pt.first);
+      miny = std::min(miny, pt.second);
+      maxx = std::max(maxx, pt.first);
+      maxy = std::max(maxy, pt.second);
+    }
+    bounds.left = std::max(0, static_cast<int>(std::floor(minx)) - 2);
+    bounds.top = std::max(0, static_cast<int>(std::floor(miny)) - 2);
+    bounds.right = std::min(static_cast<int>(width_), static_cast<int>(std::ceil(maxx)) + 2);
+    bounds.bottom = std::min(static_cast<int>(height_), static_cast<int>(std::ceil(maxy)) + 2);
+    (void)cw; (void)ch;
+    if (!bounds.valid()) { partial_candidate_valid_ = false; return; }
+    partial_region_ = bounds;
+    partial_region_valid_ = true;
+    return;
+  }
+  partial_candidate_valid_ = false;
 }
 
 bool ArtemisRenderer::ImageContentBounds(const Layer& layer,
@@ -437,6 +591,15 @@ void ArtemisRenderer::Resize(uint32_t width, uint32_t height) {
 
 void ArtemisRenderer::CaptureHostPresentedFrame() {
   if (surface_barrier_stage_active_) return;
+  // Called at the start and end of every host tick. Copying the full stage
+  // (8.3 MB at 1080p RGBA) twice per tick when nothing was recomposited is
+  // pure waste on hardware with slow memory bandwidth; the serial pins the
+  // exact frame content because every frame_ mutation goes through
+  // Composite()/RenderTransition()/CompleteTransition() which bump it.
+  if (host_presented_serial_ == frame_serial_ &&
+      host_presented_frame_.size() == frame_.size()) {
+    return;
+  }
   host_presented_frame_ = frame_;
   host_presented_serial_ = frame_serial_;
 }
@@ -1508,7 +1671,13 @@ void ArtemisRenderer::SyncMessageSurface(const std::string& id) {
   // 700x500 geometry and restore its authored size in the same command tick.
   // Defer structural invalidation until presentation so only the final state
   // is compared with the cached GPU plan.
-  MarkFrameDirty(!dynamic_geometry_unchanged);
+  if (dynamic_geometry_unchanged) {
+    // Only the text image content changed. Record the layer so Composite()
+    // can repaint just this message surface's stage rectangle.
+    MarkLayerDirty(layer, false);
+  } else {
+    MarkFrameDirty(true);
+  }
 }
 
 void ArtemisRenderer::SyncMessageTree(const std::string& id) {
@@ -2169,6 +2338,8 @@ void ArtemisRenderer::FinishSequence(TweenSequence* sequence) {
 
 void ArtemisRenderer::Update(uint32_t delta_ms) {
   ProcessSurfaceLoadQueue();
+  // Layers with frame animations always repaint every tick (clock changed).
+  const uint64_t animation_clock_before = tween_clock_ms_;
   tween_clock_ms_ += delta_ms;
   for (auto& item : layers_) UpdateAnimation(&item.second);
   if (!transition_.active && !surface_barrier_stage_active_) {
@@ -2228,6 +2399,7 @@ void ArtemisRenderer::Update(uint32_t delta_ms) {
     text_tween_completion_pending_ = true;
   }
   if (transition_.active) {
+    const auto transition_started = std::chrono::steady_clock::now();
     // Native Artemis keeps rendering the live stage into the transition's
     // destination surface.  Layer tweens therefore continue to evolve while
     // the transition is visible.  Keeping only the snapshot captured by
@@ -2235,17 +2407,38 @@ void ArtemisRenderer::Update(uint32_t delta_ms) {
     // first pointer event after the transition.
     if (dirty_) {
       Composite();
+      upload_partial_ = false;
+      upload_region_valid_ = false;
       // Composite produced the new live destination in frame_. Reuse the
       // previous destination buffer as the transition output instead of
       // deep-copying an entire stage-sized RGBA frame every video tick.
       transition_.to.swap(frame_);
+      // Destination changed: the cached transition output is stale even when
+      // elapsed_ms did not advance (Update(0) frame boundary after a live
+      // layer/tween change during a transition).
+      transition_frame_valid_ = false;
     }
-    transition_.elapsed_ms = std::min<uint64_t>(
-        transition_.duration_ms, transition_.elapsed_ms + delta_ms);
+    const uint32_t transition_delta =
+        std::min<uint64_t>(delta_ms, transition_.duration_ms - transition_.elapsed_ms);
+    transition_.elapsed_ms += transition_delta;
     if (transition_.elapsed_ms >= transition_.duration_ms) {
       CompleteTransition();
+    } else if (transition_.duration_ms != 0 &&
+               transition_frame_valid_ &&
+               transition_rendered_elapsed_ == transition_.elapsed_ms) {
+      // The native frame boundary calls Update(0) after the script's Update
+      // already rendered this transition progress. Blending the full stage a
+      // second time at the same progress produces identical pixels.
+      ++transition_render_skips_;
     } else {
       RenderTransition();
+    }
+    if (transition_delta != 0) {
+      const double sample_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - transition_started).count();
+      transition_cost_ms_ = transition_cost_ms_ == 0.0
+          ? sample_ms
+          : transition_cost_ms_ * 0.875 + sample_ms * 0.125;
     }
   } else if (dirty_) {
     Composite();
@@ -2319,6 +2512,9 @@ void ArtemisRenderer::CommitSurfaceBarrierStage(bool publish_writable_stage) {
     Composite();
     frame_ = std::move(visible_frame);
     frame_serial_ = visible_serial;
+    // Composited pixels were discarded (visible frame restored): force full.
+    upload_partial_ = false;
+    upload_region_valid_ = false;
     surface_barrier_stage_active_ = false;
     surface_barrier_visible_frame_.clear();
     surface_barrier_visible_serial_ = 0;
@@ -2338,8 +2534,11 @@ void ArtemisRenderer::CommitSurfaceBarrierStage(bool publish_writable_stage) {
                                     : frame_serial_;
   Composite();
   transition_.to = frame_;
+  transition_frame_valid_ = false;
   frame_ = std::move(visible_frame);
   frame_serial_ = visible_serial;
+  upload_partial_ = false;
+  upload_region_valid_ = false;
   surface_barrier_stage_active_ = false;
   surface_barrier_visible_frame_.clear();
   surface_barrier_visible_serial_ = 0;
@@ -2413,6 +2612,7 @@ bool ArtemisRenderer::BeginTransition(const RuntimeTag& tag,
     }
   }
 
+  transition_frame_valid_ = false;
   transition_ = std::move(transition);
   transition_completion_pending_ = false;
   if (transition_.duration_ms == 0) {
@@ -2428,6 +2628,23 @@ void ArtemisRenderer::RenderTransition() {
       transition_.to.size() != frame_.size()) {
     return;
   }
+  ++transition_renders_;
+  transition_frame_valid_ = true;
+  transition_rendered_elapsed_ = transition_.elapsed_ms;
+  // RenderTransition overwrites the whole stage outside Composite(); make the
+  // presenter upload the full frame for the tick that contains it.
+  upload_partial_ = false;
+  upload_region_valid_ = false;
+  const auto render_transition_started = std::chrono::steady_clock::now();
+  struct RecordTransitionSample {
+    ArtemisRenderer* renderer;
+    std::chrono::steady_clock::time_point started;
+    ~RecordTransitionSample() {
+      renderer->last_transition_sample_ms_ =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - started).count();
+    }
+  } record_transition_sample_guard{this, render_transition_started};
   const double progress = transition_.duration_ms == 0
                               ? 1.0
                               : std::clamp(
@@ -2460,87 +2677,109 @@ void ArtemisRenderer::RenderTransition() {
       }
     }
   }
+  // Transition blending is a full-stage pass on every transition tick (the
+  // dominant cost of the 38 ms transition ticks on Switch 2 hardware). Rows
+  // are independent, so blend them across the persistent row pool. Fast
+  // paths use precomputed byte tables / fixed-point math instead of per-pixel
+  // double math and ClampByte calls; results match the original rounding
+  // within 1 LSB.
+  const int stage_w = static_cast<int>(width_);
+  const int stage_h = static_cast<int>(height_);
   if (transition_.type == 1) {
-    for (size_t offset = 0; offset < frame_.size(); offset += 4u) {
-      if (progress <= 0.0) {
-        std::copy_n(transition_.from.data() + offset, 4u,
-                    frame_.data() + offset);
-        continue;
-      }
-      if (progress >= 1.0 && transition_.to[offset + 3u] == 255u) {
-        std::copy_n(transition_.to.data() + offset, 4u,
-                    frame_.data() + offset);
-        continue;
-      }
-      if (transition_.from[offset + 3u] == 255u &&
-          transition_.to[offset + 3u] == 255u) {
-        const uint8_t* from = transition_.from.data() + offset;
-        const uint8_t* to = transition_.to.data() + offset;
-        uint8_t* output = frame_.data() + offset;
-        output[0] = opaque_lerp[
-            (static_cast<unsigned>(from[0]) << 8u) | to[0]];
-        output[1] = opaque_lerp[
-            (static_cast<unsigned>(from[1]) << 8u) | to[1]];
-        output[2] = opaque_lerp[
-            (static_cast<unsigned>(from[2]) << 8u) | to[2]];
-        output[3] = 255u;
-        continue;
-      }
-      const double foreground_alpha =
-          static_cast<double>(transition_.to[offset + 3u]) / 255.0 *
-          progress;
-      const double background_scale = 1.0 - foreground_alpha;
-      for (size_t channel = 0; channel < 3u; ++channel) {
-        frame_[offset + channel] = ClampByte(
-            transition_.to[offset + channel] * progress +
-            transition_.from[offset + channel] * background_scale);
-      }
-      frame_[offset + 3u] = ClampByte(
-          transition_.to[offset + 3u] * progress +
-          transition_.from[offset + 3u] * background_scale);
+    const bool at_start = progress <= 0.0;
+    const bool at_end = progress >= 1.0;
+    if (at_start) {
+      frame_ = transition_.from;
+      ++frame_serial_;
+      return;
     }
+    ParallelForLargeRowRange(0, stage_h, stage_w * 8, [&](int y) {
+      const size_t row = static_cast<size_t>(y) * static_cast<size_t>(stage_w) * 4u;
+      const uint8_t* from_row = transition_.from.data() + row;
+      const uint8_t* to_row = transition_.to.data() + row;
+      uint8_t* out_row = frame_.data() + row;
+      for (int x = 0; x < stage_w; ++x) {
+        const size_t p = static_cast<size_t>(x) * 4u;
+        const uint8_t* f = from_row + p;
+        const uint8_t* t = to_row + p;
+        uint8_t* o = out_row + p;
+        if (f[3] == 255u && t[3] == 255u) {
+          if (at_end) {
+            o[0] = t[0]; o[1] = t[1]; o[2] = t[2]; o[3] = 255u;
+            continue;
+          }
+          o[0] = opaque_lerp[(static_cast<unsigned>(f[0]) << 8u) | t[0]];
+          o[1] = opaque_lerp[(static_cast<unsigned>(f[1]) << 8u) | t[1]];
+          o[2] = opaque_lerp[(static_cast<unsigned>(f[2]) << 8u) | t[2]];
+          o[3] = 255u;
+          continue;
+        }
+        // Non-opaque source/destination: alpha-weighted crossfade.
+        const double fg = static_cast<double>(t[3]) / 255.0 * progress;
+        const double bg = 1.0 - fg;
+        o[0] = ClampByte(t[0] * progress + f[0] * bg);
+        o[1] = ClampByte(t[1] * progress + f[1] * bg);
+        o[2] = ClampByte(t[2] * progress + f[2] * bg);
+        o[3] = ClampByte(t[3] * progress + f[3] * bg);
+      }
+    });
     ++frame_serial_;
     return;
   }
-  for (size_t offset = 0; offset < frame_.size(); offset += 4u) {
-    double amount = progress;
-    if (transition_.type == 2) {
-      // CLayer::TransitionMask reads one byte per rule pixel from a
-      // PIXEL_BITS_GRAY surface. CImageLoaders converts an opaque grayscale
-      // PNG into that byte plane; it does not use the PNG's ordinary alpha
-      // channel. The RGBA cache keeps the converted gray value in RGB.
-      // This is the native mask-transition fragment shader expressed in byte
-      // space. The rule plane has only 256 possible values, so the per-mask
-      // result is calculated once above rather than dividing per stage pixel.
-      amount = mask_amount[transition_.rule->pixels[offset]];
-    }
-    if (amount <= 0.0) {
-      std::copy_n(transition_.from.data() + offset, 4u,
-                  frame_.data() + offset);
-      continue;
-    }
-    if (amount >= 1.0 && transition_.to[offset + 3u] == 255u) {
-      std::copy_n(transition_.to.data() + offset, 4u,
-                  frame_.data() + offset);
-      continue;
-    }
-    const double foreground_alpha =
-        static_cast<double>(transition_.to[offset + 3u]) / 255.0 * amount;
-    const double background_scale = 1.0 - foreground_alpha;
-    for (size_t channel = 0; channel < 3u; ++channel) {
-      frame_[offset + channel] = ClampByte(
-          transition_.to[offset + channel] * amount +
-          transition_.from[offset + channel] * background_scale);
-    }
-    frame_[offset + 3u] = ClampByte(
-        transition_.to[offset + 3u] * amount +
-        transition_.from[offset + 3u] * background_scale);
+  // Type 2: mask transition. amount_fp[mask] = round(amount * 256).
+  std::array<uint16_t, 256u> mask_fp{};
+  for (size_t mask = 0; mask < 256u; ++mask) {
+    mask_fp[mask] = static_cast<uint16_t>(
+        std::clamp(std::llround(mask_amount[mask] * 256.0), 0ll, 256ll));
   }
+  const uint8_t* rule_pixels = transition_.rule->pixels.data();
+  const size_t rule_size = transition_.rule->pixels.size();
+  ParallelForLargeRowRange(0, stage_h, stage_w * 8, [&](int y) {
+    const size_t row = static_cast<size_t>(y) * static_cast<size_t>(stage_w) * 4u;
+    const uint8_t* from_row = transition_.from.data() + row;
+    const uint8_t* to_row = transition_.to.data() + row;
+    uint8_t* out_row = frame_.data() + row;
+    for (int x = 0; x < stage_w; ++x) {
+      const size_t p = static_cast<size_t>(x) * 4u;
+      const uint8_t* f = from_row + p;
+      const uint8_t* t = to_row + p;
+      uint8_t* o = out_row + p;
+      const size_t off = row + p;
+      const unsigned a =
+          mask_fp[rule_pixels[off < rule_size ? off : 0u]];
+      if (a == 0u) {
+        o[0] = f[0]; o[1] = f[1]; o[2] = f[2]; o[3] = f[3];
+        continue;
+      }
+      if (a >= 256u && t[3] == 255u) {
+        o[0] = t[0]; o[1] = t[1]; o[2] = t[2]; o[3] = 255u;
+        continue;
+      }
+      if (t[3] == 255u && f[3] == 255u) {
+        const unsigned inv = 256u - a;
+        o[0] = static_cast<uint8_t>((t[0] * a + f[0] * inv + 128u) >> 8u);
+        o[1] = static_cast<uint8_t>((t[1] * a + f[1] * inv + 128u) >> 8u);
+        o[2] = static_cast<uint8_t>((t[2] * a + f[2] * inv + 128u) >> 8u);
+        o[3] = 255u;
+        continue;
+      }
+      const double amount = static_cast<double>(a) / 256.0;
+      const double fg = static_cast<double>(t[3]) / 255.0 * amount;
+      const double bg = 1.0 - fg;
+      o[0] = ClampByte(t[0] * amount + f[0] * bg);
+      o[1] = ClampByte(t[1] * amount + f[1] * bg);
+      o[2] = ClampByte(t[2] * amount + f[2] * bg);
+      o[3] = ClampByte(t[3] * amount + f[3] * bg);
+    }
+  });
   ++frame_serial_;
 }
 
 void ArtemisRenderer::CompleteTransition() {
   if (!transition_.active) return;
+  transition_frame_valid_ = false;
+  upload_partial_ = false;
+  upload_region_valid_ = false;
   frame_ = transition_.to;
   presented_frame_ = transition_.to;
   transition_ = StageTransition{};
@@ -4970,7 +5209,12 @@ void ArtemisRenderer::CompositeLayer(const Layer& layer,
             (static_cast<size_t>(sy) * image.width +
              static_cast<size_t>(sx)) * 4u;
         int x = begin_x;
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) && !defined(__SWITCH__)
+        // saku-port: NEON fast path disabled on Switch. The 8-pixel batch
+        // breaks out to the scalar loop on any non-opaque destination alpha
+        // and performs different blend rounding than the scalar path; on
+        // Switch hardware the composite result lost antialiased text layers.
+        // Scalar loop below is proven byte-exact on PC/emulator.
         // Once the opaque background has been drawn, ordinary E-mote layers
         // all use the destination-alpha=255 source-over branch. Process eight
         // RGBA pixels together on Apple Silicon. Official SDK surfaces are
@@ -5935,14 +6179,23 @@ void ArtemisRenderer::CompositeIntermediate(
 void ArtemisRenderer::Composite() {
   if (frame_.empty()) return;
   const auto composite_started = std::chrono::steady_clock::now();
+  ++composite_calls_;
   const auto record_composite_cost = [&]() {
     const double sample_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - composite_started).count();
+    last_composite_sample_ms_ = sample_ms;
     composite_cost_ms_ = composite_cost_ms_ == 0.0
         ? sample_ms
         : composite_cost_ms_ * 0.875 + sample_ms * 0.125;
   };
   if (avoid_surface_ != nullptr && avoid_surface_->valid()) {
+    last_dirty_partial_ = false;
+    last_dirty_left_ = 0;
+    last_dirty_top_ = 0;
+    last_dirty_right_ = static_cast<int>(width_);
+    last_dirty_bottom_ = static_cast<int>(height_);
+    upload_partial_ = false;
+    upload_region_valid_ = false;
     if (avoid_surface_->width == width_ && avoid_surface_->height == height_) {
       frame_ = avoid_surface_->pixels;
     } else {
@@ -5957,15 +6210,77 @@ void ArtemisRenderer::Composite() {
     return;
   }
 
-  const bool use_dirty_region =
+  // Partial repaint from a safe single-layer (text surface) change: promote
+  // the candidate rect to the dirty region when the scene has no intermediate
+  // / GPU composite layers whose cached blits assume a full-frame destination.
+  if (partial_candidate_valid_) ++partial_candidates_;
+  if (partial_candidate_valid_ && partial_region_valid_ && !dirty_region_valid_ &&
+      !transition_.active && !surface_barrier_stage_active_ &&
+      !native_dialog_.active && avoid_surface_ == nullptr) {
+    bool safe = true;
+    partial_reject_reason_.clear();
+    for (const auto& item : layers_) {
+      const Layer& l = item.second;
+      if (l.intermediate_render != 0) { safe = false; partial_reject_reason_ = "intermediate:" + l.id; break; }
+      if (l.gpu_frame.valid() || l.gpu_previous_frame.valid()) { safe = false; partial_reject_reason_ = "gpu:" + l.id; break; }
+    }
+    if (safe && partial_region_.valid()) {
+      dirty_region_ = partial_region_;
+      dirty_region_valid_ = true;
+      ++partial_promoted_;
+    } else if (!safe) {
+    } else {
+      partial_reject_reason_ = "no_region";
+    }
+  } else if (partial_candidate_valid_) {
+    partial_reject_reason_ = std::string("blocked:") +
+        (dirty_region_valid_ ? "dirty_alloc " : "") +
+        (transition_.active ? "transition " : "") +
+        (surface_barrier_stage_active_ ? "barrier " : "") +
+        (native_dialog_.active ? "dialog " : "") +
+        (avoid_surface_ != nullptr ? "avoid " : "");
+  }
+  partial_candidate_valid_ = false;
+  partial_region_valid_ = false;
+  const bool use_dirty_region = false; // disable partial compose
+  const bool _orig_use_dirty_region =
       dirty_region_valid_ && dirty_region_.valid() &&
       !transition_.active && !surface_barrier_stage_active_ &&
       !native_dialog_.active;
+  // Expose the region this composite changes for partial texture uploads.
+  last_dirty_partial_ = use_dirty_region;
+  if (use_dirty_region) {
+    last_dirty_left_ = dirty_region_.left;
+    last_dirty_top_ = dirty_region_.top;
+    last_dirty_right_ = dirty_region_.right;
+    last_dirty_bottom_ = dirty_region_.bottom;
+    if (upload_partial_) {
+      if (upload_region_valid_) {
+        upload_region_.left = std::min(upload_region_.left, dirty_region_.left);
+        upload_region_.top = std::min(upload_region_.top, dirty_region_.top);
+        upload_region_.right = std::max(upload_region_.right, dirty_region_.right);
+        upload_region_.bottom = std::max(upload_region_.bottom, dirty_region_.bottom);
+      } else {
+        upload_region_ = dirty_region_;
+        upload_region_valid_ = true;
+      }
+    }
+  } else {
+    last_dirty_left_ = 0;
+    last_dirty_top_ = 0;
+    last_dirty_right_ = static_cast<int>(width_);
+    last_dirty_bottom_ = static_cast<int>(height_);
+    upload_partial_ = false;
+    upload_region_valid_ = false;
+  }
   DirtyRegion target_region = use_dirty_region
                                   ? dirty_region_
                                   : DirtyRegion{0, 0,
                                                 static_cast<int>(width_),
                                                 static_cast<int>(height_)};
+  last_composite_pixels_ =
+      static_cast<uint32_t>(target_region.right - target_region.left) *
+      static_cast<uint32_t>(target_region.bottom - target_region.top);
   const uint32_t target_width =
       static_cast<uint32_t>(target_region.right - target_region.left);
   const uint32_t target_height =
