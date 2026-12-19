@@ -1001,18 +1001,18 @@ class NativeSerializerWriter {
     if (!word(35, 2) ||
         !real(3, property.left) || !real(4, property.top) ||
         !real(5, property.width) || !real(6, property.height) ||
-        !real(10, property.entire_alpha) ||
+        !real(10, property.entire_alpha / 255.0f) ||
         !real(7, property.entire_anchor_x) ||
         !real(8, property.entire_anchor_y) ||
         !byte(9, property.anchor_center) ||
-        !real(11, property.entire_x_scale) ||
-        !real(12, property.entire_y_scale) ||
+        !real(11, property.entire_x_scale / 100.0f) ||
+        !real(12, property.entire_y_scale / 100.0f) ||
         !real(13, property.entire_rotate) ||
         !word(14, property.layer_mode) ||
         !byte(15, property.visible) ||
-        !real(16, property.alpha) ||
-        !real(17, property.x_scale) ||
-        !real(18, property.y_scale) ||
+        !real(16, property.alpha / 255.0f) ||
+        !real(17, property.x_scale / 100.0f) ||
+        !real(18, property.y_scale / 100.0f) ||
         !real(19, property.rotate) ||
         !Field(1, error) || !String(property.face, error) ||
         !Field(2, error) || !String(property.ruby_face, error) ||
@@ -1723,6 +1723,33 @@ bool DecodeNativeFontProperty(const NativeSerializerView& view,
       !word_field(40, "rubyoutline")) {
     return false;
   }
+
+  // Native CFontProperty::Serialize writes opacity normalized to 0..1 and
+  // scales normalized (1.0 = 100%). Convert back to the runtime's 0..255 /
+  // percent units. Legacy port saves wrote runtime units directly; values
+  // above the normalized range are kept as-is for backward compatibility.
+  const auto normalize_alpha = [&](const char* name) {
+    const auto found = output->attributes.find(name);
+    if (found == output->attributes.end()) return;
+    const double value = found->second.ToNumber();
+    if (value > 0.0 && value <= 1.000001) {
+      found->second = script::Value(value * 255.0);
+    }
+  };
+  const auto normalize_scale = [&](const char* name) {
+    const auto found = output->attributes.find(name);
+    if (found == output->attributes.end()) return;
+    const double value = found->second.ToNumber();
+    if (value > 0.0 && value <= 4.0) {
+      found->second = script::Value(value * 100.0);
+    }
+  };
+  normalize_alpha("entirealpha");
+  normalize_alpha("alpha");
+  normalize_scale("entirexscale");
+  normalize_scale("entireyscale");
+  normalize_scale("xscale");
+  normalize_scale("yscale");
 
   if (view.Field(scope_index, 14).has_value()) {
     uint32_t mode = 0;
