@@ -1070,6 +1070,7 @@ class ArtemisTextRenderer::FontBackend {
       if (error != nullptr) *error = "FreeType could not load: " + path;
       return nullptr;
     }
+    std::fprintf(stderr, "[text] loaded original font: %s (%zu bytes)\n", path.c_str(), record->bytes.size());
     FaceRecord* result = record.get();
     faces_[key] = std::move(record);
     return result;

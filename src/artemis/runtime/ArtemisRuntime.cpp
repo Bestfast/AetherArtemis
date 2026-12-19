@@ -2741,8 +2741,8 @@ bool ArtemisRuntime::ExecuteFileCommand(const RuntimeTag& tag,
         if (candidate.empty() && normalized.find('/') != std::string::npos) {
           // saku-port: retail save media (and port UI layers) may delete a
           // thumbnail/save referenced by an old absolute path that is not
-          // under this device's writable root (e.g. a PC path like "<drive>:\\Games\\...\\savedata/save0161.png"
-          // or another root's ".artemis-games/<hash>").
+          // under this device's writable root (e.g. a PC absolute path ending in
+          // savedata/save0161.png, or another root's ".artemis-games/<hash>").
           // Map it to its basename inside the current writable save dir so
           // ERASE DATA / overwrite still removes the local file.
           const size_t slash = normalized.find_last_of('/');

@@ -851,6 +851,44 @@ bool ArtemisRenderer::ResolveSurfacePath(const std::string& requested,
     if (resolved != nullptr) *resolved = candidate;
     return true;
   }
+  // saku-port: retail saves embed absolute thumbnail paths from the machine
+  // that wrote them (e.g. an absolute host path ending in savedata/save0001). Those never
+  // resolve under the portable save directory, so the Load/Save screen lost
+  // its thumbnails. Retry the basename (and lowercase form) in the current
+  // save folders when the requested path looks like a host/save path.
+  const bool host_absolute =
+      (normalized.size() >= 2u &&
+       std::isalpha(static_cast<unsigned char>(normalized[0])) != 0 &&
+       normalized[1] == ':') ||
+      (!normalized.empty() && (normalized.front() == '/' ||
+                               normalized.front() == '\\')) ||
+      normalized.find("savedata/") != std::string::npos;
+  if (host_absolute) {
+    const size_t slash = normalized.find_last_of('/');
+    const std::string basename =
+        slash == std::string::npos ? normalized : normalized.substr(slash + 1u);
+    if (!basename.empty() && basename != normalized) {
+      std::string lower = basename;
+      std::transform(lower.begin(), lower.end(), lower.begin(),
+                     [](unsigned char ch) {
+                       return static_cast<char>(std::tolower(ch));
+                     });
+      for (const std::string& name : {basename, lower}) {
+        for (const char* folder : {"savedata/", "", ".artemis-games/"}) {
+          const std::string base = std::string(folder) + name;
+          const std::array<std::string, 9> extra = {
+              base, base + ".png", base + ".PNG", base + ".jpg",
+              base + ".jpeg", base + ".JPG", base + ".JPEG",
+              base + ".psd", base + ".PSD"};
+          for (const std::string& candidate : extra) {
+            if (!vfs_->Exists(candidate)) continue;
+            if (resolved != nullptr) *resolved = candidate;
+            return true;
+          }
+        }
+      }
+    }
+  }
   return false;
 }
 
